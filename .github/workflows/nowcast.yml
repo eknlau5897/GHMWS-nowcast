@@ -1,0 +1,90 @@
+name: HKO Gridded Nowcast Engine (macOS)
+
+on:
+  schedule:
+    - cron: '*/12 * * * *'  # Backup trigger if a self-renewed chain ever stops
+  workflow_dispatch:        # Used for manual starts and automatic self-renewal
+
+concurrency:
+  group: hko-nowcast-macos
+  cancel-in-progress: false
+
+jobs:
+  run-nowcast-macos:
+    runs-on: macos-latest
+    timeout-minutes: 355
+    permissions:
+      contents: write       # Push commits to main
+      actions: write        # Allow this workflow to dispatch its own next run
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install System Dependencies (Homebrew)
+        run: |
+          brew install spatialindex geos proj
+          brew install --cask font-wqy-zenhei || true
+
+      - name: Install Python Requirements
+        run: |
+          pip install --upgrade pip
+          pip install pandas xarray pillow matplotlib numpy cartopy herbie-data
+
+      - name: Run Nowcast Loop (12m Interval + Auto-Renew)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LOOP_INTERVAL_SEC: 720
+          MAX_RUNTIME_SEC: 20400 # Renew at ~340 min before GitHub's 360m hard limit
+        run: |
+          set -e
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.io"
+
+          START_TS=$(date +%s)
+          ITER=0
+
+          while true; do
+            ITER=$((ITER + 1))
+            echo "=== Nowcast iteration ${ITER} at $(date -u) ==="
+
+            # Sync latest main before running so force-push doesn't clobber external updates
+            git fetch origin main --depth=1
+            git checkout -B main origin/main
+
+            python nowcast.py
+
+            # Squash into a single-commit orphan branch
+            git checkout --orphan temp_branch
+            git add swirls/img_2d.png swirls_3d/img_2d.png
+
+            if git diff --staged --quiet; then
+              echo "No changes in radar output to commit."
+              git checkout -B main origin/main
+              git branch -D temp_branch || true
+            else
+              git commit -m "Auto-update radar imagery: $(date -u) [Latest Only]"
+              git branch -D main || true
+              git branch -m main
+              git push origin main --force
+            fi
+
+            # Check remaining budget before sleeping 12 minutes
+            NOW_TS=$(date +%s)
+            REMAINING=$((MAX_RUNTIME_SEC - (NOW_TS - START_TS)))
+            if [ "$REMAINING" -le "$LOOP_INTERVAL_SEC" ]; then
+              echo "Runtime budget reached. Dispatching next workflow run before exiting..."
+              gh workflow run "${GITHUB_WORKFLOW}" --ref main
+              break
+            fi
+
+            echo "Sleeping for ${LOOP_INTERVAL_SEC}s (12 minutes)..."
+            sleep "$LOOP_INTERVAL_SEC"
+          done
